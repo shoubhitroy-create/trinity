@@ -633,6 +633,11 @@ def test_a_base_run_is_read_only_from_its_exact_name(tmp_path):
 # `a` fails on plain `dev` only in seed 1's test order; `c` fails nowhere on dev.
 _A_FAILS = _junit(("a", "fail"), ("b", "pass"), ("c", "pass"))
 _A_AND_C_FAIL = _junit(("a", "fail"), ("b", "pass"), ("c", "fail"))
+_UNUSABLE_BASES = {
+    "empty": _junit(),
+    "truncated": '<testsuite><testcase name="a"',
+    "unknown encoding": '<?xml version="1.0" encoding="no-such-encoding"?><testsuite/>',
+}
 
 
 def _dev_fails_a_under_seed_1(tmp_path: Path, lose_seed_1: str | None) -> dict:
@@ -652,10 +657,14 @@ def _dev_fails_a_under_seed_1(tmp_path: Path, lose_seed_1: str | None) -> dict:
         del digests["sha256_1"]
     elif lose_seed_1 == "deleted":  # reported, but its artifact is gone
         shutil.rmtree(tmp_path / "untrusted-base" / f"nightly-base-seed-1-{digests['sha256_1']}")
+    elif lose_seed_1 in _UNUSABLE_BASES:  # #5410: artifact + digest, no usable testcases
+        root = tmp_path / "untrusted-base"
+        shutil.rmtree(root / f"nightly-base-seed-1-{digests['sha256_1']}")
+        digests["sha256_1"] = _write_base(root, "1", _UNUSABLE_BASES[lose_seed_1])
     return legs, digests
 
 
-@pytest.mark.parametrize("how", ["timed out", "deleted"])
+@pytest.mark.parametrize("how", ["timed out", "deleted", *_UNUSABLE_BASES])
 def test_a_lost_base_run_never_turns_into_a_regression(tmp_path, capsys, how):
     """A failure plain `dev` shows only under the lost seed would read as new
     on every PR's leg for that seed. Fewer base runs can only add failures, so
@@ -675,6 +684,21 @@ def test_a_lost_base_run_never_turns_into_a_regression(tmp_path, capsys, how):
     assert all(_status(out, leg) is None for leg in legs[3])
     log = capsys.readouterr().out
     assert "::warning::PR 1 seed '1': regression withheld, the base run for seed(s) 1 was lost" in log, log
+
+
+@pytest.mark.parametrize("how", _UNUSABLE_BASES)
+def test_5410_every_base_run_unusable_leaves_all_prs_unverified(tmp_path, capsys, how):
+    """Matching digests do not make unusable XML a valid baseline (#5410)."""
+    legs = [_leg("1"), _leg("2"), _leg("2", pr=2)]
+    for leg in legs:
+        _write_head(tmp_path / "untrusted", leg, head=_A_FAILS)
+    digests = _bases(tmp_path, **{"1": _UNUSABLE_BASES[how], "2": _UNUSABLE_BASES[how]})
+    rc, out = _judge(tmp_path, legs, digests)
+    assert rc == 0
+    assert all(_status(out, leg) is None for leg in legs)
+    log = capsys.readouterr().out
+    assert "::warning::base seed 1:" in log and "::warning::base seed 2:" in log
+    assert "no verified base run for any seed" in log
 
 
 def test_with_every_base_run_present_dev_failures_are_known_and_a_real_regression_is_reported(tmp_path):

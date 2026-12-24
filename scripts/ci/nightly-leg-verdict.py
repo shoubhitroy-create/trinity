@@ -32,7 +32,7 @@ Rules, each one a reason this file exists:
     (`{"sha256_<seed>": "<hex>"}`, a job output no PR leg can set); any PR leg
     can upload an artifact under the base runs' pattern, so the name proves
     nothing. Every PR leg is diffed against the union of all verified base
-    runs. A base run that is missing (no digest, or nothing downloaded) is
+    runs. A base run that is missing, unparseable, or contains no testcases is
     left out and the diff reports itself degraded. Fewer base runs can only
     add failures, so a clean verdict still holds, but a regression does not:
     it may be a failure `dev` shows only under the lost seed, so that leg
@@ -58,6 +58,7 @@ import os
 import re
 import stat
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import NamedTuple
 
@@ -134,13 +135,13 @@ def _safe_file(leg_dir: Path, name: str, cap: int) -> Path | None:
 
 
 class BaseRuns(NamedTuple):
-    verified: list      # paths whose bytes match the reported digest
-    lost: list          # seeds with no digest or no downloaded run
+    verified: list      # paths with a matching digest and usable XML
+    lost: list          # seeds without a usable downloaded run
     tampered: list      # seeds whose downloaded run does not match its digest
 
 
 def base_runs(base_root: Path, digests: dict, seeds: list) -> BaseRuns:
-    """The `base` job's runs for these seeds, checked against its digests."""
+    """The `base` job's usable runs for these seeds, checked against its digests."""
     verified, lost, tampered = [], [], []
     for seed in seeds:
         want = digests.get(f"sha256_{seed}")
@@ -166,6 +167,18 @@ def base_runs(base_root: Path, digests: dict, seeds: list) -> BaseRuns:
             print(f"::error::base seed {seed}: the downloaded base run does not match the digest "
                   "the base job reported; it was replaced after upload", flush=True)
             tampered.append(seed)
+            continue
+        # The digest proves which bytes the base job uploaded, not that pytest
+        # produced a usable report. Match the diff's testcase criterion before
+        # deciding which seeds were lost (#5410).
+        try:
+            usable = next(ET.parse(found).getroot().iter("testcase"), None) is not None
+        except (ET.ParseError, LookupError, OSError, ValueError):
+            usable = False
+        if not usable:
+            warn(f"base seed {seed}: no usable JUnit XML (unparseable or empty), "
+                 "this base run is left out")
+            lost.append(seed)
             continue
         verified.append(found)
     return BaseRuns(verified, lost, tampered)
